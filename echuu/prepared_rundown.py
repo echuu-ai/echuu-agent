@@ -64,6 +64,34 @@ def validate_sections(draft, inputs, background):
     return issues
 
 
+def repair_request(previous, problems):
+    """Name each rejected sentence with its length; the model miscounts when only told the limits."""
+    texts = {
+        line.get("id"): line.get("text")
+        for section in ("opening", "closing")
+        for line in (previous.get(section) if isinstance(previous.get(section), list) else [])
+        if isinstance(line, dict)
+    }
+    notes = []
+    for issue in problems:
+        line, text = issue.get("id"), texts.get(issue.get("id"))
+        count = len(text) if isinstance(text, str) else 0
+        if issue.get("code") == "sentence_bounds" and count and not 10 <= count <= 25:
+            change = f"太短，至少再加{14 - count}个字符" if count < 10 else f"太长，至少删掉{count - 20}个字符"
+            notes.append(f"{line}「{text}」现有{count}个字符，{change}，改写成14至20个字符。")
+        elif issue.get("code") == "sentence_bounds" and count:
+            notes.append(f"{line} 首尾不能有空格或换行。")
+        else:
+            notes.append(" ".join(str(part) for part in (issue.get("section"), line, issue.get("code")) if part))
+    return (
+        "\n上一轮返回的结果没有通过检查：\n"
+        + json.dumps(previous, ensure_ascii=False)
+        + "\n必须改写的地方：\n"
+        + "\n".join(dict.fromkeys(notes))
+        + "\n其余句子可以保留。不放宽句数、长度或内容约束，重新返回完整opening和closing。"
+    )
+
+
 def generate_sections(engine, inputs, background, draft):
     """Generate the selected opening/closing before any room or TTS is opened."""
     schema = {
@@ -91,7 +119,7 @@ def generate_sections(engine, inputs, background, draft):
     prompt = """为已通过校验的正文补齐开场和收尾，正文不得重写。返回 opening、closing 两个数组的 JSON 对象。
 开场2至3句，ID依次O001、O002、O003；先自然打招呼，再过渡到正文，不自报身份、不念主题或节目预告。
 收尾1至2句，ID依次C001、C002；简短收束既定正文并道别，不升华，不致谢陪伴，不依赖直播中是否收到礼物，不新增事件或经历。
-每句严格10至25个字符（含标点），口语，无括号动作和内部指令。每行只有id、text、emotion三个字段。
+每句14至22个字符（含标点），少于10个或多于25个字符都不合格；口语，无括号动作和内部指令。每行只有id、text、emotion三个字段。
 开场情绪joy/excited/surprised/shy；收尾joy/relaxed/shy。
 保留用户人设和背景，口癖仅用配置中的词；不编造已收到的礼物、弹幕或亲身经历；现实事实只引用给定背景。
 DATA:\n""" + json.dumps(
@@ -105,6 +133,7 @@ DATA:\n""" + json.dumps(
     language_rule = output_language_instruction(inputs.language)
     prompt += "\n" + language_rule + " Aim for 15–20 characters per line, including spaces and punctuation."
 
+    first = prompt
     trace = []
     engine._prepared_rundown_trace = trace
     for attempt in range(3):
@@ -131,10 +160,7 @@ DATA:\n""" + json.dumps(
         )
         if not problems:
             return obj
-        prompt += (
-            "\n修复上一轮，不放宽句数、长度或内容约束。重新返回完整opening和closing。\n"
-            + json.dumps({"previous": obj, "issues": problems}, ensure_ascii=False)
-        )
+        prompt = first + repair_request(obj, problems)
     raise RundownValidationError(problems)
 
 

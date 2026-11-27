@@ -76,7 +76,7 @@ def issues_for(lines,config):
         if CONTRAST.search(line['text']):issues.append({'id':line['id'],'code':'defensive_contrast','reason':'去掉先否定再解释的套式；保留事实，直接说原因或行动。'})
         if DIRECTION.search(line['text']):issues.append({'id':line['id'],'code':'action_direction','reason':'把必要动作变成口头事件叙述，去掉当场表演和镜头指令。'})
         if GENERIC_TAIL.search(line['text']):issues.append({'id':line['id'],'code':'generic_tail','reason':'保留故事结果，去掉无来由的忘词/弃讲尾句。'})
-        if '喵' in line['text'] and '喵' not in allowed:issues.append({'id':line['id'],'code':'unassigned_tic','reason':'人物未配置喵口癖，不要凭空卖萌。'})
+        if '喵' in line['text'] and '喵' not in allowed:issues.append({'id':line['id'],'code':'unassigned_tic','reason':'人物未配置喵口癖：这一段不能出现“喵”字，写到猫叫也改成“叫了一声”这类说法。'})
     return issues
 
 

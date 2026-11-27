@@ -103,22 +103,91 @@ DATA:\n''' + json.dumps({'input': data, 'plan': plan, 'draft': draft, 'line_id':
     return {**draft, 'lines': [{**item, 'text': item['text'] + expansion['continuation']} if item['id'] == line['id'] else dict(item) for item in draft['lines']]}
 
 
+# Problems that can be fixed on the flagged beats or the quote list alone.
+LOCAL_ISSUES = frozenset({
+    'defensive_contrast', 'action_direction', 'generic_tail', 'unassigned_tic',
+    'wrong_language', 'quotable_count', 'invented_quotable',
+})
+PATCH_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'patches': {'type': 'array', 'items': {
+            'type': 'object',
+            'properties': {'id': {'type': 'string'}, 'text': {'type': 'string', 'minLength': 1}},
+            'required': ['id', 'text'], 'additionalProperties': False,
+        }},
+        'quotables': DRAFT_SCHEMA['properties']['quotables'],
+    },
+    'required': ['patches', 'quotables'], 'additionalProperties': False,
+}
+
+
+def patch_flagged_beats(call, draft, data, problems):
+    """Rewrite only the flagged beats and pick the quotes again; every other beat stays verbatim."""
+    reasons = {}
+    for issue in problems:
+        if issue.get('id'):
+            reasons.setdefault(issue['id'], []).append(issue.get('reason') or issue['code'])
+    targets = [
+        {'id': line['id'], 'text': line['text'], 'chars': len(line['text']), 'issues': reasons[line['id']]}
+        for line in draft['lines'] if line['id'] in reasons
+    ]
+    prompt = '''只改写 DATA.targets 里的段落，并重新挑选引用句；不重写整稿，不返回其他段落。
+每个 target 按它的 issues 改写：保留该段的事实、人物和前后衔接，字数不少于原段落的 chars。
+quotables 给 1 至 2 条：line_id 是已有段落 ID，quote 是该段最终台词里逐字连续的 4 至 80 个字符，不加引号、省略号，不改标点。优先引用没有被改写的段落。
+targets 为空时 patches 返回空数组，只重新挑选 quotables。
+返回 {"patches":[{"id":"L001","text":"改写后的整段台词"}],"quotables":[{"line_id":"L002","quote":"正文原文","why_shareable":"原因"}]}。
+DATA:\n''' + json.dumps({'input': data, 'draft': draft, 'targets': targets}, ensure_ascii=False)
+    if any(issue.get('code') == 'wrong_language' for issue in problems):
+        prompt += "\nRewrite every target and matching quote. " + output_language_instruction(data["language"])
+    patch = call(prompt, repair_mode=True, response_schema=PATCH_SCHEMA)
+    patches = patch.get('patches') if isinstance(patch, dict) else None
+    if (
+        not isinstance(patches, list) or not isinstance(patch.get('quotables'), list)
+        or any(not isinstance(item, dict) or not isinstance(item.get('text'), str) or not item['text'].strip() for item in patches)
+    ):
+        raise ValueError('invalid beat patch')
+    # Rewrites of beats that were not flagged are ignored; the accepted text stays.
+    texts = {item['id']: item['text'] for item in patches if item.get('id') in reasons}
+    if set(texts) != set(reasons):
+        raise ValueError('beat patch misses a flagged beat')
+    return {**draft, 'lines': [{**line, 'text': texts.get(line['id'], line['text'])} for line in draft['lines']], 'quotables': patch['quotables']}
+
+
+def next_repair_step(draft, problems, budget):
+    """Choose the narrowest repair that can clear the remaining problems."""
+    codes = {issue.get('code') for issue in problems}
+    if not isinstance(draft, dict) or 'format' in codes:
+        return 'full_draft'
+    if repair_constraints(draft, budget)['excess_chars']:
+        return 'full_draft'
+    local = codes - {'duration'}
+    if not local:
+        return 'expand_beat'
+    return 'patch_beats' if local <= LOCAL_ISSUES else 'full_draft'
+
+
 def generate_valid_draft(call, prompt, data, plan, selected, budget, config, trace):
-    """Repair drafts, then expand short beats within the unchanged six-call budget."""
+    """Repair only what failed, within the unchanged six-call budget.
+
+    A whole-draft rewrite often returns the same text or a shorter one, so flagged beats
+    are patched in place and a short draft is expanded; the whole draft is redone only when
+    it is malformed, too long, or a narrower step made no progress.
+    """
     obj = None
     problems = []
+    redo = False
     trace['draft_attempts'] = []
     for attempt in range(5):
-        previous = obj
-        shortfall = isinstance(previous, dict) and len(problems) == 1 and problems[0].get('code') == 'duration' and problems[0].get('chars', 0) < budget['min_chars']
-        if attempt > 2 and not shortfall:
-            break
+        previous, known = obj, problems
+        mode = 'full_draft' if attempt == 0 or redo else next_repair_step(previous, known, budget)
+        redo = False
         obj = None
-        mode = 'full_draft'
         try:
-            if attempt >= 2 and shortfall:
-                mode = 'expand_beat'
+            if mode == 'expand_beat':
                 obj = expand_short_draft(call, previous, data, plan, budget)
+            elif mode == 'patch_beats':
+                obj = patch_flagged_beats(call, previous, data, known)
             else:
                 obj = call(prompt, repair_mode=attempt > 0)
             problems = validate_draft(obj, budget, config)
@@ -136,6 +205,13 @@ def generate_valid_draft(call, prompt, data, plan, selected, budget, config, tra
             trace['initial_issues'] = problems
         if not problems:
             return obj
+        if mode != 'full_draft':
+            if any(issue.get('code') == 'format' for issue in problems):
+                # Keep the usable draft; an unusable narrow answer must not replace it.
+                obj, problems, redo = previous, known, True
+                constraints = repair_constraints(obj, budget)
+            elif problems == known:
+                redo = True
         prompt = '''修复本次直播草稿，返回完整正文 JSON，不返回补丁或解释。
 保留本次人设、事实和话题。简短表达指每句简洁，不得减少所要求的段落数或总字数。
 按 constraints 补足有实际信息的对话和步骤，优先写7段，每段2至3个简短句子；
@@ -145,7 +221,7 @@ def generate_valid_draft(call, prompt, data, plan, selected, budget, config, tra
 严格输出 {"lines":[{"id":"L001","text":"台词"}],"quotables":[{"line_id":"L001","quote":"正文原文","why_shareable":"原因"}]}。
 DATA:\n''' + json.dumps({
             'input': data, 'plan': plan, 'selected': selected, 'draft': obj,
-            'previous_output': trace['raw_outputs'][-1],
+            'previous_output': trace['raw_outputs'][-1] if mode == 'full_draft' else None,
             'issues': problems, 'constraints': constraints,
         }, ensure_ascii=False)
         if any(issue.get("code") == "wrong_language" for issue in problems):
@@ -217,6 +293,9 @@ DATA:\n'''+json.dumps(data,ensure_ascii=False))
         prompt='''根据选中的事件写完整60–120秒口头clip。必须写7段，每段约50–65个字符，总计约350–450字（以预算为准）。不能交一个150字的大纲。用实质对话和递进支撑，禁止重复铺垫、动作旁白、抽象感悟凑字数。开头有听下去的问题，中间至少两次新信息推进，结尾兑现开头。1–2句能单独引用的有趣话必须长在故事里，贴这个人物，不能只是给物件加人格。口吻是对直播观众聊趣事，可以有接话、复述对方的原话和轻轻吐槽；每个对话来回有实际信息，不要像默片只描写人的手、表情和动作。不要每段重新开场，不要介绍自己人设。
 返回 {lines:[{id:"L001",text:"可直接说的台词"}...5至10段],quotables:[{line_id,quote:"对应正文精确原文",why_shareable}]}。
 DATA:\n'''+json.dumps({'input':data,'plan':plan,'selected':selected},ensure_ascii=False)
+        if '喵' not in ' '.join(str(tic) for tic in data['speech_tics']):
+            # The validator rejects the character anywhere; say so before the first draft.
+            prompt+='\n人物没有配置喵口癖：正文不能出现“喵”字，写到猫叫用“叫了一声”这类说法。'
         obj=generate_valid_draft(call,prompt,data,plan,selected,budget,config,trace)
         trace.update(status='completed',final_draft=obj,chars=sum(len(l['text']) for l in obj['lines']),semantic_status='skipped',audio_status='not_measured')
         return [ScriptLineV4(id=l['id'],text=l['text'],stage='Hook' if i==0 else 'Resolution' if i==len(obj['lines'])-1 else 'Build-up',interruption_cost=.4,key_info=[]) for i,l in enumerate(obj['lines'])]
